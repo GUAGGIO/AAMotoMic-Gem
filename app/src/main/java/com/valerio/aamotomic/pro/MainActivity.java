@@ -511,6 +511,22 @@ public class MainActivity extends Activity {
                 + " | autoStart=" + chkAutoStart.isChecked());
 
         stopService(new Intent(this, AudioRouterService.class));
+        if (!AudioRouterService.isBluetoothEnabled()) {
+            Toast.makeText(this, I18n.isIt(this)
+                    ? "Impostazioni salvate. Bluetooth spento: il servizio si avvierà quando accendi il BT e colleghi il casco."
+                    : "Settings saved. Bluetooth is OFF: service will auto-start when BT is ON and headset connects.",
+                    Toast.LENGTH_LONG).show();
+            uiHandler.postDelayed(this::refreshStatusUi, 200L);
+            return;
+        }
+        if (!AudioRouterService.isTargetBluetoothConnected(this, mac)) {
+            Toast.makeText(this, I18n.isIt(this)
+                    ? "Impostazioni salvate. Interfono non connesso: il servizio si avvierà automaticamente alla connessione."
+                    : "Settings saved. Intercom not connected: service will auto-start upon connection.",
+                    Toast.LENGTH_LONG).show();
+            uiHandler.postDelayed(this::refreshStatusUi, 200L);
+            return;
+        }
         uiHandler.postDelayed(() -> {
             startRouterService();
             Toast.makeText(this, I18n.toastSaved(this), Toast.LENGTH_SHORT).show();
@@ -545,6 +561,17 @@ public class MainActivity extends Activity {
                 return;
             }
             saveSettingsFromUi();
+            if (!AudioRouterService.isBluetoothEnabled()) {
+                Toast.makeText(this, I18n.toastBtDisabled(this), Toast.LENGTH_LONG).show();
+                return;
+            }
+            if (!AudioRouterService.isTargetBluetoothConnected(this, mac)) {
+                Toast.makeText(this, I18n.isIt(this)
+                        ? "Interfono non connesso. Accendi l'auricolare e riprova (o lascia Auto-Start attivo)."
+                        : "Intercom not connected. Turn on your headset and try again (or keep Auto-Start ON).",
+                        Toast.LENGTH_LONG).show();
+                return;
+            }
             startRouterService();
             uiHandler.postDelayed(this::refreshStatusUi, 200L);
         }
@@ -576,7 +603,8 @@ public class MainActivity extends Activity {
         }
         if (!needed.isEmpty()) {
             requestPermissions(needed.toArray(new String[0]), REQ_PERMISSIONS);
-        } else if (!AudioRouterService.isRunning && !AppPrefs.getTargetMac(this).isEmpty()) {
+        } else if (!AudioRouterService.isRunning
+                && AudioRouterService.isTargetBluetoothConnected(this, AppPrefs.getTargetMac(this))) {
             startRouterService();
         }
     }

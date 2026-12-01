@@ -20,8 +20,8 @@ public final class I18n {
 
     public static String subtitle(Context ctx) {
         return isIt(ctx)
-                ? "v11.0-Gem • Ottimizzato per Gemini & Android Auto"
-                : "v11.0-Gem • Optimized for Gemini & Android Auto";
+                ? "v11.1-Gem • Ottimizzato per Gemini & Android Auto"
+                : "v11.1-Gem • Optimized for Gemini & Android Auto";
     }
 
     public static String btnHelp(Context ctx) {

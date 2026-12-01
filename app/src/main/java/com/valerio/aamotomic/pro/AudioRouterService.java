@@ -5,8 +5,12 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothDevice;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
 import android.media.AudioAttributes;
 import android.media.AudioDeviceInfo;
@@ -46,6 +50,7 @@ public class AudioRouterService extends Service {
 
     public static final String ACTION_PREARM_AA_MIC = "com.valerio.aamotomic.pro.ACTION_PREARM_AA_MIC";
     public static final String ACTION_INTERRUPT_SPEECH = "com.valerio.aamotomic.pro.ACTION_INTERRUPT_SPEECH";
+    public static final String EXTRA_FROM_BT_CONNECT = "from_bt_connect";
 
     public static volatile boolean isRunning = false;
     public static volatile boolean isSessionOpen = false;
@@ -83,6 +88,8 @@ public class AudioRouterService extends Service {
     private boolean speechInterruptedByUser = false;
     private long speechInterruptedTimestamp = 0L;
     private boolean releaseInProgress = false;
+    private long serviceStartTimeMs = 0L;
+    private int consecutiveDisconnectedTicks = 0;
 
     private final Runnable releaseStep1Runnable = new Runnable() {
         @Override
@@ -118,11 +125,30 @@ public class AudioRouterService extends Service {
     private AudioManager.AudioPlaybackCallback playbackCallback;
     private Object commDeviceListener; // AudioManager.OnCommunicationDeviceChangedListener (API 31+)
     private Object modeChangedListener; // AudioManager.OnModeChangedListener (API 31+)
+    private BroadcastReceiver btStateReceiver;
 
     private final Runnable watchdogRunnable = new Runnable() {
         @Override
         public void run() {
             if (!isRunning) return;
+            long now = System.currentTimeMillis();
+            if (!isBluetoothEnabled()) {
+                DiagLogger.log(AudioRouterService.this, "[WATCHDOG] Bluetooth spento -> arresto servizio.");
+                stopSelf();
+                return;
+            }
+            if (now - serviceStartTimeMs >= 8000L) {
+                if (!isTargetBluetoothConnected(AudioRouterService.this, targetMac)) {
+                    consecutiveDisconnectedTicks++;
+                    if (consecutiveDisconnectedTicks >= 2) {
+                        DiagLogger.log(AudioRouterService.this, "[WATCHDOG] Interfono target scollegato (" + targetMac + ") -> arresto servizio.");
+                        stopSelf();
+                        return;
+                    }
+                } else {
+                    consecutiveDisconnectedTicks = 0;
+                }
+            }
             evaluateAudioState("watchdog");
             long nextDelay = computeNextTickMs();
             mainHandler.postDelayed(this, nextDelay);
@@ -148,6 +174,7 @@ public class AudioRouterService extends Service {
         }
         createNotificationChannel();
         registerNativeAudioCallbacks();
+        registerBtStateReceiver();
     }
 
     @Override
@@ -169,6 +196,26 @@ public class AudioRouterService extends Service {
             DiagLogger.log(this, "[SERVICE] Avvio annullato: nessun MAC configurato.");
             stopSelf();
             return START_NOT_STICKY;
+        }
+
+        if (!isBluetoothEnabled()) {
+            DiagLogger.log(this, "[SERVICE] Avvio annullato: Bluetooth spento.");
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+
+        boolean fromBtConnect = intent != null && intent.getBooleanExtra(EXTRA_FROM_BT_CONNECT, false);
+        if (!fromBtConnect && !isTargetBluetoothConnected(this, targetMac)) {
+            DiagLogger.log(this, "[SERVICE] Avvio annullato: interfono target (" + targetMac + ") non connesso.");
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+
+        boolean wasRunning = isRunning;
+        isRunning = true;
+        if (!wasRunning || fromBtConnect) {
+            serviceStartTimeMs = System.currentTimeMillis();
+            consecutiveDisconnectedTicks = 0;
         }
 
         if (intent != null && intent.getAction() != null) {
@@ -213,6 +260,7 @@ public class AudioRouterService extends Service {
     public void onDestroy() {
         isRunning = false;
         mainHandler.removeCallbacksAndMessages(null);
+        unregisterBtStateReceiver();
         unregisterNativeAudioCallbacks();
         releaseWakeLock();
         performFullAudioCleanup();
@@ -876,6 +924,116 @@ public class AudioRouterService extends Service {
                 DiagLogger.log(this, "[WAKELOCK] CPU PartialWakeLock rilasciato.");
             }
         } catch (Exception ignored) {
+        }
+    }
+
+    public static boolean isBluetoothEnabled() {
+        try {
+            BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+            return adapter != null && adapter.isEnabled();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public static boolean isTargetBluetoothConnected(Context ctx, String mac) {
+        if (ctx == null || mac == null || mac.trim().isEmpty() || !isBluetoothEnabled()) {
+            return false;
+        }
+        String target = mac.trim();
+        AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+        if (am == null) return false;
+
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                List<AudioDeviceInfo> commDevs = am.getAvailableCommunicationDevices();
+                if (commDevs != null) {
+                    for (AudioDeviceInfo dev : commDevs) {
+                        int t = dev.getType();
+                        if (t == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                                || t == AudioDeviceInfo.TYPE_BLE_HEADSET) {
+                            if (safeGetAddress(dev).equalsIgnoreCase(target)) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            AudioDeviceInfo[] allDevs = am.getDevices(AudioManager.GET_DEVICES_ALL);
+            if (allDevs != null) {
+                for (AudioDeviceInfo dev : allDevs) {
+                    int t = dev.getType();
+                    if (t == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                            || t == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+                            || t == AudioDeviceInfo.TYPE_BLE_HEADSET) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                            if (safeGetAddress(dev).equalsIgnoreCase(target)) {
+                                return true;
+                            }
+                        } else {
+                            return true;
+                        }
+                    }
+                }
+            }
+        } catch (Exception e) {
+            DiagLogger.log(ctx, "[BT] Query device connection warning: " + e.getMessage());
+        }
+        return false;
+    }
+
+    private void registerBtStateReceiver() {
+        if (btStateReceiver != null) return;
+        btStateReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                if (intent == null || intent.getAction() == null) return;
+                String act = intent.getAction();
+                if (BluetoothAdapter.ACTION_STATE_CHANGED.equals(act)) {
+                    int state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR);
+                    if (state == BluetoothAdapter.STATE_OFF || state == BluetoothAdapter.STATE_TURNING_OFF) {
+                        DiagLogger.log(AudioRouterService.this, "[BT] Bluetooth spento -> arresto immediato servizio.");
+                        stopSelf();
+                    }
+                } else if (BluetoothDevice.ACTION_ACL_DISCONNECTED.equals(act)) {
+                    BluetoothDevice dev;
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        dev = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice.class);
+                    } else {
+                        //noinspection deprecation
+                        dev = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
+                    }
+                    if (dev != null) {
+                        String addr = "";
+                        try {
+                            addr = dev.getAddress();
+                        } catch (SecurityException ignored) {
+                        }
+                        if (addr != null && addr.equalsIgnoreCase(targetMac)) {
+                            DiagLogger.log(AudioRouterService.this, "[BT] Interfono scollegato (" + addr + ") -> arresto immediato servizio.");
+                            stopSelf();
+                        }
+                    }
+                }
+            }
+        };
+        IntentFilter filter = new IntentFilter();
+        filter.addAction(BluetoothAdapter.ACTION_STATE_CHANGED);
+        filter.addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(btStateReceiver, filter, Context.RECEIVER_EXPORTED);
+        } else {
+            registerReceiver(btStateReceiver, filter);
+        }
+    }
+
+    private void unregisterBtStateReceiver() {
+        if (btStateReceiver != null) {
+            try {
+                unregisterReceiver(btStateReceiver);
+            } catch (Exception ignored) {
+            }
+            btStateReceiver = null;
         }
     }
 

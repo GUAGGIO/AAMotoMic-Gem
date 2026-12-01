@@ -10,8 +10,8 @@ android {
         applicationId "com.valerio.aamotomic.pro"
         minSdk 24
         targetSdk 35
-        versionCode 22
-        versionName "11.0-Gem"
+        versionCode 23
+        versionName "11.1-Gem"
     }
 
     buildTypes {

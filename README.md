@@ -1,7 +1,7 @@
 # AAMotoMic Gem 🏍️🎙️
 
 [![Android](https://img.shields.io/badge/Android-11%20to%2016%20(HyperOS%20%7C%20OneUI%20%7C%20Pixel)-blue.svg)](https://developer.android.com)
-[![Version](https://img.shields.io/badge/Version-11.0--Gem-success.svg)](https://github.com/GUAGGIO/AAMotoMic-Gem/releases)
+[![Version](https://img.shields.io/badge/Version-11.1--Gem-success.svg)](https://github.com/GUAGGIO/AAMotoMic-Gem/releases)
 [![License](https://img.shields.io/badge/License-GPLv3%2FMIT-orange.svg)](LICENSE)
 
 **AAMotoMic Gem** is an advanced open-source Android utility that seamlessly routes Android Auto microphone input and Google Assistant / Gemini voice responses directly to your motorcycle Bluetooth helmet intercom (Cardo, Sena, Midland, FreedConn, VR1, etc.).
@@ -75,10 +75,16 @@ If Gemini is reading a lengthy response (e.g., a long Wikipedia summary or news 
 
 ---
 
+### 7. Smart Bluetooth Power-Off & Disconnect Auto-Stop (`v11.1-Gem`)
+* Automatically stops `AudioRouterService` immediately when Bluetooth is turned off (`STATE_OFF` / `STATE_TURNING_OFF`) or when the target helmet intercom disconnects (`ACL_DISCONNECTED` + watchdog safety check).
+* Prevents the background routing service from starting or staying active while Bluetooth is turned off or while the intercom is not connected.
+
+---
+
 ## 📱 Hardware & Software Compatibility
 
 ### 🔬 Verified & Tested Hardware (Our Testbed)
-Every feature, timeout fix, and audio behavior in **v11.0-Gem** was specifically tested and verified on:
+Every feature, timeout fix, and audio behavior in **v11.1-Gem** was specifically tested and verified on:
 * **Phone:** Xiaomi POCO X7 Pro (`Xiaomi 2412DPC0AG`)
 * **OS:** Xiaomi HyperOS (Android 15 / MediaTek Dimensity 8300-Ultra)
 * **Helmet Intercom:** VR1 Bluetooth Helmet Intercom (`4E:F4:81:8E:E7:05`)

@@ -1,5 +1,6 @@
 package com.valerio.aamotomic.pro;
 
+import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.content.BroadcastReceiver;
 import android.content.Context;
@@ -7,8 +8,8 @@ import android.content.Intent;
 import android.os.Build;
 
 /**
- * Listens for Bluetooth intercom connection/disconnection events to automatically
- * start or stop AudioRouterService when Auto-Start is enabled.
+ * Listens for Bluetooth adapter off and intercom ACL connection/disconnection events
+ * to automatically start or stop AudioRouterService when Auto-Start is enabled.
  */
 public class BtConnectionReceiver extends BroadcastReceiver {
 
@@ -20,6 +21,15 @@ public class BtConnectionReceiver extends BroadcastReceiver {
         if (Intent.ACTION_BOOT_COMPLETED.equals(action)
                 || "android.intent.action.QUICKBOOT_POWERON".equals(action)) {
             DiagLogger.log(context, "[BT-RECEIVER] Boot completato, pronto per eventi Bluetooth.");
+            return;
+        }
+
+        if (BluetoothAdapter.ACTION_STATE_CHANGED.equals(action)) {
+            int state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR);
+            if (state == BluetoothAdapter.STATE_OFF || state == BluetoothAdapter.STATE_TURNING_OFF) {
+                DiagLogger.log(context, "[BT-RECEIVER] Bluetooth spento -> Arresto AudioRouterService.");
+                context.stopService(new Intent(context, AudioRouterService.class));
+            }
             return;
         }
 
@@ -48,6 +58,7 @@ public class BtConnectionReceiver extends BroadcastReceiver {
             if (AppPrefs.isAutoStartEnabled(context)) {
                 DiagLogger.log(context, "[BT-RECEIVER] Interfono connesso (" + deviceMac + ") -> Avvio AudioRouterService.");
                 Intent svc = new Intent(context, AudioRouterService.class);
+                svc.putExtra(AudioRouterService.EXTRA_FROM_BT_CONNECT, true);
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     context.startForegroundService(svc);
                 } else {
