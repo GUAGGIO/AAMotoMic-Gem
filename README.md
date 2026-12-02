@@ -87,7 +87,7 @@ If Gemini is reading a lengthy response (e.g., a long Wikipedia summary or news 
 Every feature, timeout fix, and audio behavior in **v11.1-Gem** was specifically tested and verified on:
 * **Phone:** Xiaomi POCO X7 Pro (`Xiaomi 2412DPC0AG`)
 * **OS:** Xiaomi HyperOS (Android 15 / MediaTek Dimensity 8300-Ultra)
-* **Helmet Intercom:** VR1 Bluetooth Helmet Intercom (`4E:F4:81:8E:E7:05`)
+* **Helmet Intercom:** VR1 Bluetooth Helmet Intercom
 * **Motorcycle Display:** TF807 Linux Motorcycle Display (`1600x600`, Zlink5 v1.0.1, OpenCar GAL 1.4)
 * **Voice Engines:** Google Gemini & Google Assistant via Android Auto (`com.google.android.projection.gearhead`)
 
