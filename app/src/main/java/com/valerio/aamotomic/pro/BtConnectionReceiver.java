@@ -27,7 +27,9 @@ public class BtConnectionReceiver extends BroadcastReceiver {
         if (BluetoothAdapter.ACTION_STATE_CHANGED.equals(action)) {
             int state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR);
             if (state == BluetoothAdapter.STATE_OFF || state == BluetoothAdapter.STATE_TURNING_OFF) {
-                DiagLogger.log(context, "[BT-RECEIVER] Bluetooth spento -> Arresto AudioRouterService.");
+                if (AudioRouterService.isRunning) {
+                    DiagLogger.log(context, "[BT-RECEIVER] Bluetooth spento -> Arresto AudioRouterService.");
+                }
                 context.stopService(new Intent(context, AudioRouterService.class));
             }
             return;
@@ -68,7 +70,9 @@ public class BtConnectionReceiver extends BroadcastReceiver {
                 DiagLogger.log(context, "[BT-RECEIVER] Interfono connesso (" + deviceMac + "), ma Auto-Start è OFF.");
             }
         } else if (BluetoothDevice.ACTION_ACL_DISCONNECTED.equals(action)) {
-            DiagLogger.log(context, "[BT-RECEIVER] Interfono disconnesso (" + deviceMac + ") -> Arresto AudioRouterService.");
+            if (AudioRouterService.isRunning) {
+                DiagLogger.log(context, "[BT-RECEIVER] Interfono disconnesso (" + deviceMac + ") -> Arresto AudioRouterService.");
+            }
             context.stopService(new Intent(context, AudioRouterService.class));
         }
     }

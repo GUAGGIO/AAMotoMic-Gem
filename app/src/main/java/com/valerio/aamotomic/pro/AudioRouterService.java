@@ -5,8 +5,11 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.bluetooth.BluetoothA2dp;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothHeadset;
+import android.bluetooth.BluetoothProfile;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -29,6 +32,7 @@ import android.os.PowerManager;
 import android.os.Process;
 
 import java.util.List;
+import java.util.Set;
 
 /**
  * Event-Driven + Watchdog Foreground Service for routing Android Auto voice commands
@@ -51,6 +55,11 @@ public class AudioRouterService extends Service {
     public static final String ACTION_PREARM_AA_MIC = "com.valerio.aamotomic.pro.ACTION_PREARM_AA_MIC";
     public static final String ACTION_INTERRUPT_SPEECH = "com.valerio.aamotomic.pro.ACTION_INTERRUPT_SPEECH";
     public static final String EXTRA_FROM_BT_CONNECT = "from_bt_connect";
+    private static final int MODE_ASSISTANT_CONVERSATION = 7;
+    private static final long CONNECTION_GRACE_PERIOD_MS = 25_000L;
+
+    private static volatile BluetoothHeadset headsetProxy = null;
+    private static volatile BluetoothA2dp a2dpProxy = null;
 
     public static volatile boolean isRunning = false;
     public static volatile boolean isSessionOpen = false;
@@ -88,6 +97,17 @@ public class AudioRouterService extends Service {
     private boolean speechInterruptedByUser = false;
     private long speechInterruptedTimestamp = 0L;
     private boolean releaseInProgress = false;
+    private boolean modeForcedByUs = false;
+    private boolean sawAssistantMode7InSession = false;
+    private boolean hadRecordingInSession = false;
+    private boolean loggedRouteSuccessInSession = false;
+    private boolean playedReadyBeepInSession = false;
+    private long mode7PreArmUntilMs = 0L;
+    private long lastTargetMissingLogMs = 0L;
+    private int consecutiveScoFailAttempts = 0;
+    private int keepAliveSessionId = -1;
+    private long lastKeepAliveStopMs = 0L;
+    private long lastWakeLockAcquireMs = 0L;
     private long serviceStartTimeMs = 0L;
     private int consecutiveDisconnectedTicks = 0;
 
@@ -109,11 +129,14 @@ public class AudioRouterService extends Service {
         public void run() {
             if (!releaseInProgress || isSessionOpen) return;
             try {
-                if (audioManager.getMode() == AudioManager.MODE_IN_COMMUNICATION) {
+                int currentMode = audioManager.getMode();
+                if ((modeForcedByUs || currentMode == AudioManager.MODE_IN_COMMUNICATION)
+                        && currentMode != AudioManager.MODE_IN_CALL) {
                     audioManager.setMode(AudioManager.MODE_NORMAL);
                 }
             } catch (Exception ignored) {
             }
+            modeForcedByUs = false;
             finishReleaseState();
         }
     };
@@ -137,10 +160,10 @@ public class AudioRouterService extends Service {
                 stopSelf();
                 return;
             }
-            if (now - serviceStartTimeMs >= 8000L) {
+            if (now - serviceStartTimeMs >= CONNECTION_GRACE_PERIOD_MS) {
                 if (!isTargetBluetoothConnected(AudioRouterService.this, targetMac)) {
                     consecutiveDisconnectedTicks++;
-                    if (consecutiveDisconnectedTicks >= 2) {
+                    if (consecutiveDisconnectedTicks >= 5) {
                         DiagLogger.log(AudioRouterService.this, "[WATCHDOG] Interfono target scollegato (" + targetMac + ") -> arresto servizio.");
                         stopSelf();
                         return;
@@ -173,6 +196,7 @@ public class AudioRouterService extends Service {
             cpuWakeLock.setReferenceCounted(false);
         }
         createNotificationChannel();
+        initBluetoothProfileProxies();
         registerNativeAudioCallbacks();
         registerBtStateReceiver();
     }
@@ -262,6 +286,7 @@ public class AudioRouterService extends Service {
         mainHandler.removeCallbacksAndMessages(null);
         unregisterBtStateReceiver();
         unregisterNativeAudioCallbacks();
+        closeBluetoothProfileProxies();
         releaseWakeLock();
         performFullAudioCleanup();
         isSessionOpen = false;
@@ -312,7 +337,9 @@ public class AudioRouterService extends Service {
                     // the user pressed the intercom button to interrupt the response.
                     long now = System.currentTimeMillis();
                     if (isSessionOpen && !releaseInProgress && !speechInterruptedByUser) {
-                        if (!lastRecState && hasAssistantSpokenInSession && scoConnectedInSession && !isScoOnSafe()) {
+                        if (Build.VERSION.SDK_INT < 37 && !sawAssistantMode7InSession
+                                && !lastRecState && hasAssistantSpokenInSession
+                                && scoConnectedInSession && !isScoOnSafe()) {
                             evaluateAudioState("event:intercomButtonInterrupt");
                             return;
                         }
@@ -378,9 +405,25 @@ public class AudioRouterService extends Service {
         boolean musicActive = audioManager.isMusicActive();
         boolean scoOn = isScoOnSafe();
 
+        int prevMode = lastMode;
         if (mode != lastMode) {
             DiagLogger.log(this, "[MODE] " + lastMode + " -> " + mode + " (" + triggerSource + ")");
             lastMode = mode;
+        }
+
+        if (mode == MODE_ASSISTANT_CONVERSATION && prevMode != MODE_ASSISTANT_CONVERSATION
+                && !releaseInProgress && now >= cooldownUntilTimestamp) {
+            sawAssistantMode7InSession = true;
+            if (!recActive && !hadRecordingInSession) {
+                mode7PreArmUntilMs = now + 2500L;
+                DiagLogger.log(this, "[PRE-ARM] Rilevato MODE_ASSISTANT_CONVERSATION (7) -> pre-aggancio immediato SCO!");
+            }
+        }
+        if (mode == MODE_ASSISTANT_CONVERSATION && isSessionOpen) {
+            sawAssistantMode7InSession = true;
+        }
+        if (recActive) {
+            mode7PreArmUntilMs = 0L; // Recording has started; recActive now owns the session lifecycle
         }
 
         if (scoOn != lastScoState) {
@@ -390,11 +433,15 @@ public class AudioRouterService extends Service {
 
         if (isSessionOpen && scoOn) {
             scoConnectedInSession = true;
+            consecutiveScoFailAttempts = 0;
         }
 
         // If the Assistant is speaking (mic idle) and SCO drops after already being connected,
         // the user pressed the physical intercom button to stop the response!
-        if (isSessionOpen && !releaseInProgress && !recActive
+        // Skip on Android 17 / MODE_ASSISTANT_CONVERSATION (7), where Gemini itself intentionally
+        // drops SCO right after ASR ends to speak its reply over stereo A2DP.
+        if (Build.VERSION.SDK_INT < 37 && !sawAssistantMode7InSession
+                && isSessionOpen && !releaseInProgress && !recActive
                 && hasAssistantSpokenInSession && (speakActive || lastSpeakState)
                 && scoConnectedInSession && !scoOn) {
             DiagLogger.log(this, "[INTERRUPT] Pulsante interfono premuto durante risposta -> stop immediato Assistente e ripristino A2DP!");
@@ -428,7 +475,13 @@ public class AudioRouterService extends Service {
         // IMPORTANT: Do NOT use (mode == MODE_IN_COMMUNICATION) as a trigger here because
         // our own service sets MODE_IN_COMMUNICATION to prevent Android's 6-second idle SCO drop
         // during long Assistant answers!
-        boolean activeNow = recActive || speakActive || (mode == AudioManager.MODE_IN_CALL);
+        boolean preArmedByMode7 = (now < mode7PreArmUntilMs);
+        // Keep SCO continuously open from pre-arm / recording right through Gemini's USAGE_ASSISTANT
+        // TTS answer so Android 17 never routes the opening syllable (or whole reply) to EARPIECE [2]!
+        boolean activeNow = recActive
+                || preArmedByMode7
+                || speakActive
+                || (mode == AudioManager.MODE_IN_CALL);
 
         if (activeNow) {
             // Cancel any pending release steps immediately so a resumed sentence is NEVER cut off!
@@ -443,25 +496,58 @@ public class AudioRouterService extends Service {
                 wasMusicActiveOnOpen = musicActive;
                 hasAssistantSpokenInSession = false;
                 scoConnectedInSession = scoOn;
+                sawAssistantMode7InSession = (mode == MODE_ASSISTANT_CONVERSATION || preArmedByMode7);
+                hadRecordingInSession = recActive;
+                loggedRouteSuccessInSession = false;
+                playedReadyBeepInSession = false;
+                consecutiveScoFailAttempts = 0;
                 speechInterruptedByUser = false;
                 acquireWakeLock();
                 DiagLogger.log(this, "[SESSION] Aperta | WasMusicActive=" + wasMusicActiveOnOpen
                         + " | trigger=" + triggerSource);
                 updateNotification("Sessione Vocale Attiva -> Interfono");
+            } else {
+                renewWakeLockIfNeeded(now);
             }
-            if (speakActive) {
+            if (recActive) {
+                hadRecordingInSession = true;
+            }
+            if (recRisingEdge) {
+                hasAssistantSpokenInSession = false;
+            }
+            if (speakActive && !recActive) {
                 hasAssistantSpokenInSession = true;
             }
             lastActiveTimestamp = now;
-            checkAndForceSco(recRisingEdge);
-        } else if (isScoForced && !releaseInProgress) {
-            // If Assistant hasn't spoken yet after user finished talking, allow at least 8.5s
-            // for Google Assistant / Gemini server processing over mobile data!
-            long effectiveWaitMs = hasAssistantSpokenInSession
-                    ? releaseDelayMs
-                    : Math.max(releaseDelayMs, 8500L);
+            checkAndForceSco(recRisingEdge || (preArmedByMode7 && !isScoForced));
+        } else if ((isScoForced || isSessionOpen) && !releaseInProgress) {
+            boolean unusedPreArm = sawAssistantMode7InSession
+                    && !hadRecordingInSession && !hasAssistantSpokenInSession;
+            boolean mode7SpokenDone = hasAssistantSpokenInSession
+                    && (Build.VERSION.SDK_INT >= 37 || sawAssistantMode7InSession);
+            boolean mode7ExitedCleanly = sawAssistantMode7InSession && !modeForcedByUs
+                    && hadRecordingInSession && !hasAssistantSpokenInSession
+                    && mode == AudioManager.MODE_NORMAL;
+            long effectiveWaitMs;
+            String releaseReason;
+            if (unusedPreArm) {
+                effectiveWaitMs = 200L;
+                releaseReason = "Pre-arm mode=7 scaduto senza registrazione: rilascio rapido";
+            } else if (mode7SpokenDone) {
+                effectiveWaitMs = Math.min(releaseDelayMs, 1200L);
+                releaseReason = "Fine risposta Gemini (Android 17): rilascio rapido HFP (" + effectiveWaitMs + "ms)";
+            } else if (mode7ExitedCleanly) {
+                effectiveWaitMs = 500L;
+                releaseReason = "Google uscito da mode=7 -> rilascio rapido HFP (500ms)";
+            } else if (hasAssistantSpokenInSession) {
+                effectiveWaitMs = releaseDelayMs;
+                releaseReason = "Fine parlato: release delay (" + effectiveWaitMs + "ms) scaduto";
+            } else {
+                effectiveWaitMs = Math.max(releaseDelayMs, 8500L);
+                releaseReason = "Fine parlato: release delay (" + effectiveWaitMs + "ms) scaduto";
+            }
             if (now - lastActiveTimestamp >= effectiveWaitMs) {
-                releaseScoSession("Fine parlato: release delay (" + effectiveWaitMs + "ms) scaduto");
+                releaseScoSession(releaseReason);
             }
         }
 
@@ -475,32 +561,41 @@ public class AudioRouterService extends Service {
         }
     }
 
-    private void checkAndForceSco(boolean recRisingEdge) {
+    private void checkAndForceSco(boolean urgentTrigger) {
         String currentAddr = getCurrentCommunicationDeviceAddress();
         boolean scoOn = isScoOnSafe();
         long now = System.currentTimeMillis();
 
-        // Keep our UID active in PlaybackActivityMonitor so AudioDeviceBroker never triggers
-        // its 6000ms MSG_I_CHECK_COMMUNICATION_ROUTE_CLIENT_STATE inactivity drop!
-        startScoKeepAliveTrack();
-
         if (currentAddr.equalsIgnoreCase(targetMac)) {
+            // Keep our UID active in PlaybackActivityMonitor so AudioDeviceBroker never triggers
+            // its 6000ms MSG_I_CHECK_COMMUNICATION_ROUTE_CLIENT_STATE inactivity drop!
+            startScoKeepAliveTrack();
             if (!isScoForced) {
                 isScoForced = true;
                 activeDeviceSummary = " Connesso a " + targetMac;
-                DiagLogger.log(this, ">>> SUCCESS: Microfono instradato all'interfono (" + targetMac + ")");
+            }
+            if (scoOn && !loggedRouteSuccessInSession) {
+                loggedRouteSuccessInSession = true;
+                DiagLogger.log(this, ">>> SUCCESS: Microfono e SCO attivi su interfono (" + targetMac + ")");
+                int curMode = audioManager.getMode();
+                if (!playedReadyBeepInSession
+                        && curMode != AudioManager.MODE_IN_CALL
+                        && (lastRecState || now < mode7PreArmUntilMs)) {
+                    playedReadyBeepInSession = true;
+                    playScoReadyBeep();
+                }
             }
             if (!scoOn) {
                 // Re-activate if user is speaking OR Assistant is actively speaking its response,
                 // with 1500ms debounce so async SCO negotiation has time to complete.
-                if ((recRisingEdge || lastRecState || lastSpeakState)
+                if ((urgentTrigger || lastRecState || lastSpeakState)
                         && (now - lastForceScoTimestamp >= 1500L)) {
                     DiagLogger.log(this, "[SCO] SCO disconnesso durante voce/risposta attiva, riattivo...");
                     forceScoToTarget();
                 }
             } else if (AppPrefs.isAggressiveMode(this)) {
                 aggressiveReassertTick++;
-                if ((recRisingEdge || aggressiveReassertTick >= 6)
+                if ((urgentTrigger || aggressiveReassertTick >= 6)
                         && (now - lastForceScoTimestamp >= 1500L)) {
                     aggressiveReassertTick = 0;
                     aggressiveSessionReasserts++;
@@ -508,7 +603,8 @@ public class AudioRouterService extends Service {
                 }
             }
         } else {
-            if (now - lastForceScoTimestamp >= 1500L || recRisingEdge) {
+            long elapsedSinceForce = now - lastForceScoTimestamp;
+            if (elapsedSinceForce >= 1500L || (urgentTrigger && elapsedSinceForce >= 350L)) {
                 if (now - lastLogThrottleTimestamp > 2000L) {
                     DiagLogger.log(this, "[ROUTING] Mic attuale='" + currentAddr + "', forzo target='" + targetMac + "'");
                     lastLogThrottleTimestamp = now;
@@ -520,17 +616,30 @@ public class AudioRouterService extends Service {
 
     /**
      * Routes the microphone and Assistant voice output to the target intercom.
-     * Starts a silent AudioTrack in our own UID before calling setCommunicationDevice(),
-     * preventing Android 14/15/16's AudioDeviceBroker from killing the SCO link after 6.0s
-     * when Google Assistant (different UID) is speaking a long answer.
+     * Dispatches setMode/setCommunicationDevice immediately at 0ms, then starts the silent
+     * keep-alive AudioTrack so AudioDeviceBroker never kills SCO after 6.0s.
      */
     @SuppressWarnings("deprecation")
     private void forceScoToTarget() {
         lastForceScoTimestamp = System.currentTimeMillis();
-        startScoKeepAliveTrack();
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             try {
+                int preMode = audioManager.getMode();
+                if (preMode != AudioManager.MODE_IN_CALL
+                        && preMode != AudioManager.MODE_IN_COMMUNICATION) {
+                    try {
+                        audioManager.setMode(AudioManager.MODE_IN_COMMUNICATION);
+                        modeForcedByUs = true;
+                        int postMode = audioManager.getMode();
+                        if (preMode == MODE_ASSISTANT_CONVERSATION || postMode != preMode) {
+                            DiagLogger.log(this, "[MODE-FORCE] setMode(MODE_IN_COMMUNICATION): "
+                                    + preMode + " -> " + postMode);
+                        }
+                    } catch (Exception e) {
+                        DiagLogger.log(this, "[MODE-FORCE] setMode warning: " + e.getMessage());
+                    }
+                }
                 List<AudioDeviceInfo> devices = audioManager.getAvailableCommunicationDevices();
                 boolean found = false;
                 for (AudioDeviceInfo dev : devices) {
@@ -550,12 +659,32 @@ public class AudioRouterService extends Service {
                                 DiagLogger.log(this, "[SCO] setCommunicationDevice FAILED: type="
                                         + type + " addr=" + addr);
                             }
+                            if (!isScoOnSafe()) {
+                                if (consecutiveScoFailAttempts >= 1) {
+                                    try {
+                                        audioManager.startBluetoothSco();
+                                        audioManager.setBluetoothScoOn(true);
+                                        DiagLogger.log(this, "[SCO-FALLBACK] startBluetoothSco() ausiliario invocato (retry #"
+                                                + consecutiveScoFailAttempts + ", mode=" + audioManager.getMode() + ")");
+                                    } catch (Exception e) {
+                                        DiagLogger.log(this, "[SCO-FALLBACK] startBluetoothSco warning: " + e.getMessage());
+                                    }
+                                }
+                                consecutiveScoFailAttempts++;
+                            } else {
+                                consecutiveScoFailAttempts = 0;
+                            }
                             break;
                         }
                     }
                 }
                 if (!found) {
-                    DiagLogger.log(this, "[SCO] Target " + targetMac + " non presente tra communication devices disponibili.");
+                    long nowMs = System.currentTimeMillis();
+                    if (nowMs - lastTargetMissingLogMs >= 5000L) {
+                        DiagLogger.log(this, "[SCO] Target " + targetMac + " non presente tra communication devices disponibili.");
+                        lastTargetMissingLogMs = nowMs;
+                    }
+                    trySwitchActiveHfpDevice(targetMac);
                 }
             } catch (Exception e) {
                 DiagLogger.log(this, "[SCO] Errore setCommunicationDevice: " + e.getMessage());
@@ -572,6 +701,9 @@ public class AudioRouterService extends Service {
             isScoForced = true;
             activeDeviceSummary = "SCO Legacy attivo (" + targetMac + ")";
         }
+
+        // Start keep-alive AFTER dispatching setMode/setCommunicationDevice so routing reacts in ~0ms.
+        startScoKeepAliveTrack();
     }
 
     /**
@@ -601,7 +733,7 @@ public class AudioRouterService extends Service {
             int frameCount = 800; // 100ms of 16-bit mono digital silence
             byte[] silence = new byte[frameCount * 2];
             AudioAttributes attrs = new AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING)
+                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build();
             AudioFormat format = new AudioFormat.Builder()
@@ -617,6 +749,7 @@ public class AudioRouterService extends Service {
                     AudioManager.AUDIO_SESSION_ID_GENERATE);
             scoKeepAliveTrack.write(silence, 0, silence.length);
             scoKeepAliveTrack.setLoopPoints(0, frameCount, -1);
+            keepAliveSessionId = scoKeepAliveTrack.getAudioSessionId();
             scoKeepAliveTrack.play();
             DiagLogger.log(this, "[KEEPALIVE] Silent AudioTrack attivo (anti-timeout 6s AudioDeviceBroker).");
         } catch (Exception e) {
@@ -638,6 +771,7 @@ public class AudioRouterService extends Service {
             } catch (Exception ignored) {
             }
             scoKeepAliveTrack = null;
+            lastKeepAliveStopMs = System.currentTimeMillis();
             DiagLogger.log(this, "[KEEPALIVE] Silent AudioTrack rilasciato.");
         }
     }
@@ -656,7 +790,8 @@ public class AudioRouterService extends Service {
         DiagLogger.log(this, "[RELEASE] Avvio rilascio mic (" + reason + ")");
         stopScoKeepAliveTrack();
         releaseWakeLock();
-        cooldownUntilTimestamp = System.currentTimeMillis() + 2500L;
+        boolean isFastMode7 = (sawAssistantMode7InSession || Build.VERSION.SDK_INT >= 37);
+        cooldownUntilTimestamp = System.currentTimeMillis() + (isFastMode7 ? 800L : 2500L);
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             try {
@@ -684,6 +819,12 @@ public class AudioRouterService extends Service {
         wasMusicActiveOnOpen = false;
         hasAssistantSpokenInSession = false;
         scoConnectedInSession = false;
+        sawAssistantMode7InSession = false;
+        hadRecordingInSession = false;
+        loggedRouteSuccessInSession = false;
+        playedReadyBeepInSession = false;
+        mode7PreArmUntilMs = 0L;
+        consecutiveScoFailAttempts = 0;
         lastSpeechDetectedTimestamp = 0L;
         releaseInProgress = false;
         activeDeviceSummary = "In ascolto (" + targetMac + ")";
@@ -750,6 +891,7 @@ public class AudioRouterService extends Service {
             audioManager.setMode(AudioManager.MODE_NORMAL);
         } catch (Exception ignored) {
         }
+        modeForcedByUs = false;
     }
 
     /**
@@ -831,6 +973,7 @@ public class AudioRouterService extends Service {
             return false;
         }
         boolean speechDetectedNow = false;
+        int voiceCommCount = 0;
 
         try {
             List<AudioPlaybackConfiguration> configs = audioManager.getActivePlaybackConfigurations();
@@ -840,7 +983,9 @@ public class AudioRouterService extends Service {
                     AudioAttributes attrs = cfg.getAudioAttributes();
                     if (attrs == null) continue;
                     int usage = attrs.getUsage();
+                    int contentType = attrs.getContentType();
                     if (usage == AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING) continue;
+                    if (contentType == AudioAttributes.CONTENT_TYPE_SONIFICATION) continue;
 
                     // Assistant / Gemini Voice response (16)
                     if (usage == AudioAttributes.USAGE_ASSISTANT) {
@@ -855,16 +1000,29 @@ public class AudioRouterService extends Service {
                         break;
                     }
 
-                    // Active Voice Communication (2)
+                    // Active Voice Communication (2) - guard against self-triggering from our silent keep-alive track
                     if (usage == AudioAttributes.USAGE_VOICE_COMMUNICATION) {
-                        int mode = audioManager.getMode();
-                        if (mode == AudioManager.MODE_IN_COMMUNICATION
-                                || mode == AudioManager.MODE_IN_CALL
-                                || isSessionOpen
-                                || isRecordingNow) {
-                            speechDetectedNow = true;
-                            break;
+                        boolean isOwnTrack = false;
+                        try {
+                            Object uidObj = cfg.getClass().getMethod("getClientUid").invoke(cfg);
+                            if (uidObj instanceof Integer && ((Integer) uidObj) == Process.myUid()) {
+                                isOwnTrack = true;
+                            }
+                        } catch (Exception ignored) {
                         }
+                        if (!isOwnTrack && keepAliveSessionId > 0) {
+                            try {
+                                Object sidObj = cfg.getClass().getMethod("getSessionId").invoke(cfg);
+                                if (sidObj instanceof Integer && ((Integer) sidObj) == keepAliveSessionId) {
+                                    isOwnTrack = true;
+                                }
+                            } catch (Exception ignored) {
+                            }
+                        }
+                        if (!isOwnTrack) {
+                            voiceCommCount++;
+                        }
+                        continue;
                     }
 
                     // Navigation Guidance (12): only trigger SCO if mic is actively recording
@@ -873,6 +1031,29 @@ public class AudioRouterService extends Service {
                             speechDetectedNow = true;
                             break;
                         }
+                    }
+                }
+            }
+            if (!speechDetectedNow && voiceCommCount > 0) {
+                boolean ownKeepAliveActiveOrStale = false;
+                try {
+                    ownKeepAliveActiveOrStale = (scoKeepAliveTrack != null
+                            && scoKeepAliveTrack.getPlayState() == AudioTrack.PLAYSTATE_PLAYING);
+                } catch (Exception ignored) {
+                }
+                if (!ownKeepAliveActiveOrStale && lastKeepAliveStopMs > 0L
+                        && (now - lastKeepAliveStopMs) < 1000L) {
+                    ownKeepAliveActiveOrStale = true;
+                }
+                int externalVoiceComm = voiceCommCount - (ownKeepAliveActiveOrStale ? 1 : 0);
+                if (externalVoiceComm > 0) {
+                    int mode = audioManager.getMode();
+                    if (mode == AudioManager.MODE_IN_COMMUNICATION
+                            || mode == AudioManager.MODE_IN_CALL
+                            || mode == MODE_ASSISTANT_CONVERSATION
+                            || isSessionOpen
+                            || isRecordingNow) {
+                        speechDetectedNow = true;
                     }
                 }
             }
@@ -897,9 +1078,10 @@ public class AudioRouterService extends Service {
         }
 
         // Multi-sentence speech smoothing: keep speechActive TRUE during natural pauses
-        // between sentences (up to 2500ms), preventing long answers from cutting off
+        // between sentences (900ms on Android 17 / mode=7 to avoid staying stuck in HFP, 2500ms legacy)
         if (isSessionOpen && lastSpeechDetectedTimestamp > 0L) {
-            if (now - lastSpeechDetectedTimestamp < 2500L) {
+            long smoothMs = (Build.VERSION.SDK_INT >= 37 || sawAssistantMode7InSession) ? 900L : 2500L;
+            if (now - lastSpeechDetectedTimestamp < smoothMs) {
                 return true;
             }
         }
@@ -907,11 +1089,85 @@ public class AudioRouterService extends Service {
         return false;
     }
 
+    /**
+     * Plays a soft 70ms two-note chime (880 Hz -> 1174.66 Hz) directly inside the active SCO channel
+     * so the rider hears an unmistakable "mic ready" confirmation even when Android mutes Google's
+     * opening A2DP chime during the A2DP -> SCO radio switch.
+     */
+    private void playScoReadyBeep() {
+        Thread t = new Thread(() -> {
+            AudioTrack track = null;
+            try {
+                Thread.sleep(60L);
+                if (!isRunning || !isSessionOpen || !isScoOnSafe()) {
+                    return;
+                }
+                int sampleRate = 8000;
+                int totalSamples = 560; // 70ms total (35ms + 35ms)
+                byte[] pcm = new byte[totalSamples * 2];
+                for (int i = 0; i < totalSamples; i++) {
+                    double freq = (i < 280) ? 880.0 : 1174.66;
+                    int localIdx = (i < 280) ? i : (i - 280);
+                    double env = Math.sin(Math.PI * localIdx / 280.0);
+                    double sample = Math.sin(2.0 * Math.PI * freq * i / sampleRate) * env * 7000.0;
+                    short s = (short) Math.max(Short.MIN_VALUE, Math.min(Short.MAX_VALUE, Math.round(sample)));
+                    pcm[i * 2] = (byte) (s & 0xFF);
+                    pcm[i * 2 + 1] = (byte) ((s >> 8) & 0xFF);
+                }
+                AudioAttributes attrs = new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build();
+                AudioFormat format = new AudioFormat.Builder()
+                        .setSampleRate(sampleRate)
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build();
+                track = new AudioTrack(
+                        attrs,
+                        format,
+                        pcm.length,
+                        AudioTrack.MODE_STATIC,
+                        AudioManager.AUDIO_SESSION_ID_GENERATE);
+                track.write(pcm, 0, pcm.length);
+                track.play();
+                DiagLogger.log(AudioRouterService.this, "[BEEP] Segnale acustico SCO pronto riprodotto nel casco.");
+                Thread.sleep(180L);
+            } catch (Exception e) {
+                DiagLogger.log(AudioRouterService.this, "[BEEP] Errore riproduzione beep SCO: " + e.getMessage());
+            } finally {
+                if (track != null) {
+                    try {
+                        track.stop();
+                    } catch (Exception ignored) {
+                    }
+                    try {
+                        track.release();
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }, "AAMotoMic-ScoReadyBeep");
+        t.setDaemon(true);
+        t.start();
+    }
+
     private void acquireWakeLock() {
         try {
             if (cpuWakeLock != null && !cpuWakeLock.isHeld()) {
-                cpuWakeLock.acquire(60_000L);
+                cpuWakeLock.acquire(360_000L);
+                lastWakeLockAcquireMs = System.currentTimeMillis();
                 DiagLogger.log(this, "[WAKELOCK] CPU PartialWakeLock acquisito (schermo rimane spento).");
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void renewWakeLockIfNeeded(long now) {
+        try {
+            if (cpuWakeLock != null && (!cpuWakeLock.isHeld() || now - lastWakeLockAcquireMs >= 45_000L)) {
+                cpuWakeLock.acquire(360_000L);
+                lastWakeLockAcquireMs = now;
             }
         } catch (Exception ignored) {
         }
@@ -936,49 +1192,180 @@ public class AudioRouterService extends Service {
         }
     }
 
+    private void initBluetoothProfileProxies() {
+        try {
+            BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+            if (adapter == null) return;
+            BluetoothProfile.ServiceListener listener = new BluetoothProfile.ServiceListener() {
+                @Override
+                public void onServiceConnected(int profile, BluetoothProfile proxy) {
+                    if (profile == BluetoothProfile.HEADSET && proxy instanceof BluetoothHeadset) {
+                        headsetProxy = (BluetoothHeadset) proxy;
+                    } else if (profile == BluetoothProfile.A2DP && proxy instanceof BluetoothA2dp) {
+                        a2dpProxy = (BluetoothA2dp) proxy;
+                    }
+                }
+
+                @Override
+                public void onServiceDisconnected(int profile) {
+                    if (profile == BluetoothProfile.HEADSET) {
+                        headsetProxy = null;
+                    } else if (profile == BluetoothProfile.A2DP) {
+                        a2dpProxy = null;
+                    }
+                }
+            };
+            adapter.getProfileProxy(this, listener, BluetoothProfile.HEADSET);
+            adapter.getProfileProxy(this, listener, BluetoothProfile.A2DP);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void closeBluetoothProfileProxies() {
+        try {
+            BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+            if (adapter != null) {
+                BluetoothHeadset hs = headsetProxy;
+                if (hs != null) {
+                    adapter.closeProfileProxy(BluetoothProfile.HEADSET, hs);
+                }
+                BluetoothA2dp a2dp = a2dpProxy;
+                if (a2dp != null) {
+                    adapter.closeProfileProxy(BluetoothProfile.A2DP, a2dp);
+                }
+            }
+        } catch (Exception ignored) {
+        } finally {
+            headsetProxy = null;
+            a2dpProxy = null;
+        }
+    }
+
+    private void trySwitchActiveHfpDevice(String target) {
+        BluetoothHeadset hs = headsetProxy;
+        if (hs == null || target == null || target.isEmpty()) return;
+        try {
+            List<BluetoothDevice> connected = hs.getConnectedDevices();
+            if (connected == null) return;
+            for (BluetoothDevice btDev : connected) {
+                String addr = "";
+                try {
+                    addr = btDev.getAddress();
+                } catch (SecurityException ignored) {
+                }
+                if (addr != null && addr.equalsIgnoreCase(target)) {
+                    try {
+                        hs.getClass().getMethod("setActiveDevice", BluetoothDevice.class)
+                                .invoke(hs, btDev);
+                        DiagLogger.log(this, "[BT] Richiesto setActiveDevice HFP su target (" + target + ")");
+                    } catch (Throwable ignored) {
+                    }
+                    break;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
     public static boolean isTargetBluetoothConnected(Context ctx, String mac) {
         if (ctx == null || mac == null || mac.trim().isEmpty() || !isBluetoothEnabled()) {
             return false;
         }
         String target = mac.trim();
-        AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
-        if (am == null) return false;
 
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                List<AudioDeviceInfo> commDevs = am.getAvailableCommunicationDevices();
-                if (commDevs != null) {
-                    for (AudioDeviceInfo dev : commDevs) {
+        // Layer 1: AudioManager (active audio routing devices)
+        AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+        if (am != null) {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    List<AudioDeviceInfo> commDevs = am.getAvailableCommunicationDevices();
+                    if (commDevs != null) {
+                        for (AudioDeviceInfo dev : commDevs) {
+                            int t = dev.getType();
+                            if (t == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                                    || t == AudioDeviceInfo.TYPE_BLE_HEADSET) {
+                                if (safeGetAddress(dev).equalsIgnoreCase(target)) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+                AudioDeviceInfo[] allDevs = am.getDevices(AudioManager.GET_DEVICES_ALL);
+                if (allDevs != null) {
+                    for (AudioDeviceInfo dev : allDevs) {
                         int t = dev.getType();
                         if (t == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                                || t == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
                                 || t == AudioDeviceInfo.TYPE_BLE_HEADSET) {
-                            if (safeGetAddress(dev).equalsIgnoreCase(target)) {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                                if (safeGetAddress(dev).equalsIgnoreCase(target)) {
+                                    return true;
+                                }
+                            } else {
                                 return true;
                             }
                         }
                     }
                 }
+            } catch (Exception e) {
+                DiagLogger.log(ctx, "[BT] Query device connection warning: " + e.getMessage());
             }
-            AudioDeviceInfo[] allDevs = am.getDevices(AudioManager.GET_DEVICES_ALL);
-            if (allDevs != null) {
-                for (AudioDeviceInfo dev : allDevs) {
-                    int t = dev.getType();
-                    if (t == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
-                            || t == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
-                            || t == AudioDeviceInfo.TYPE_BLE_HEADSET) {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                            if (safeGetAddress(dev).equalsIgnoreCase(target)) {
-                                return true;
-                            }
-                        } else {
+        }
+
+        // Layer 2: BluetoothHeadset / BluetoothA2dp profile proxies
+        try {
+            BluetoothHeadset hs = headsetProxy;
+            if (hs != null) {
+                List<BluetoothDevice> hsDevs = hs.getConnectedDevices();
+                if (hsDevs != null) {
+                    for (BluetoothDevice dev : hsDevs) {
+                        if (dev != null && target.equalsIgnoreCase(dev.getAddress())) {
                             return true;
                         }
                     }
                 }
             }
-        } catch (Exception e) {
-            DiagLogger.log(ctx, "[BT] Query device connection warning: " + e.getMessage());
+        } catch (Exception ignored) {
         }
+        try {
+            BluetoothA2dp a2dp = a2dpProxy;
+            if (a2dp != null) {
+                List<BluetoothDevice> a2dpDevs = a2dp.getConnectedDevices();
+                if (a2dpDevs != null) {
+                    for (BluetoothDevice dev : a2dpDevs) {
+                        if (dev != null && target.equalsIgnoreCase(dev.getAddress())) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+
+        // Layer 3: Bonded BluetoothDevice.isConnected() fallback (works before AudioManager/proxies settle)
+        try {
+            BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+            if (adapter != null) {
+                Set<BluetoothDevice> bonded = adapter.getBondedDevices();
+                if (bonded != null) {
+                    for (BluetoothDevice dev : bonded) {
+                        if (dev != null && target.equalsIgnoreCase(dev.getAddress())) {
+                            try {
+                                Object res = dev.getClass().getMethod("isConnected").invoke(dev);
+                                if (Boolean.TRUE.equals(res)) {
+                                    return true;
+                                }
+                            } catch (Exception ignored) {
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+
         return false;
     }
 
@@ -992,6 +1379,7 @@ public class AudioRouterService extends Service {
                 if (BluetoothAdapter.ACTION_STATE_CHANGED.equals(act)) {
                     int state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR);
                     if (state == BluetoothAdapter.STATE_OFF || state == BluetoothAdapter.STATE_TURNING_OFF) {
+                        isRunning = false;
                         DiagLogger.log(AudioRouterService.this, "[BT] Bluetooth spento -> arresto immediato servizio.");
                         stopSelf();
                     }
@@ -1010,6 +1398,7 @@ public class AudioRouterService extends Service {
                         } catch (SecurityException ignored) {
                         }
                         if (addr != null && addr.equalsIgnoreCase(targetMac)) {
+                            isRunning = false;
                             DiagLogger.log(AudioRouterService.this, "[BT] Interfono scollegato (" + addr + ") -> arresto immediato servizio.");
                             stopSelf();
                         }

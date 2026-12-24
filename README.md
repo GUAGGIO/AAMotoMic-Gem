@@ -1,7 +1,7 @@
 # AAMotoMic Gem 🏍️🎙️
 
-[![Android](https://img.shields.io/badge/Android-11%20to%2016%20(HyperOS%20%7C%20OneUI%20%7C%20Pixel)-blue.svg)](https://developer.android.com)
-[![Version](https://img.shields.io/badge/Version-11.1--Gem-success.svg)](https://github.com/GUAGGIO/AAMotoMic-Gem/releases)
+[![Android](https://img.shields.io/badge/Android-11%20to%2017%20(HyperOS%20%7C%20OneUI%20%7C%20Pixel)-blue.svg)](https://developer.android.com)
+[![Version](https://img.shields.io/badge/Version-11.6--Gem-success.svg)](https://github.com/GUAGGIO/AAMotoMic-Gem/releases)
 [![License](https://img.shields.io/badge/License-GPLv3%2FMIT-orange.svg)](LICENSE)
 
 **AAMotoMic Gem** is an advanced open-source Android utility that seamlessly routes Android Auto microphone input and Google Assistant / Gemini voice responses directly to your motorcycle Bluetooth helmet intercom (Cardo, Sena, Midland, FreedConn, VR1, etc.).
@@ -35,7 +35,7 @@ Through low-level logcat and reverse-engineering of Android's `AudioService` and
 4. At exactly the 6.0-second mark, `AudioDeviceBroker` flags the client as inactive and **forcibly tears down the Bluetooth SCO channel**, severing the audio stream while Gemini is still reading the answer!
 
 #### 💡 The Gem Keep-Alive Solution:
-**AAMotoMic Gem** injects an active, zero-filled digital silence `AudioTrack` (`USAGE_VOICE_COMMUNICATION_SIGNALLING`) under its own UID while a voice session is active. This satisfies `PlaybackActivityMonitor` at the kernel/framework level without consuming audio bandwidth, altering volume, or affecting music focus. As a result, **Gemini can speak uninterrupted for 30 seconds, 1 minute, or as long as needed.**
+**AAMotoMic Gem** injects an active, zero-filled digital silence `AudioTrack` (`USAGE_VOICE_COMMUNICATION` since `v11.2-Gem` for Android 17 `AMSCO` compatibility; previously `USAGE_VOICE_COMMUNICATION_SIGNALLING`) under its own UID while a voice session is active. This satisfies `PlaybackActivityMonitor` at the kernel/framework level without consuming audio bandwidth, altering volume, or affecting music focus. As a result, **Gemini can speak uninterrupted for 30 seconds, 1 minute, or as long as needed.**
 
 ---
 
@@ -81,21 +81,38 @@ If Gemini is reading a lengthy response (e.g., a long Wikipedia summary or news 
 
 ---
 
+### 8. Android 17 (SDK 37) Gemini Routing, Watchdog Hardening & Multi-Turn Fix (`v11.2-Gem` → `v11.6-Gem`)
+* **Android 17 `MODE_ASSISTANT_CONVERSATION (7)` & `AMSCO` support (`v11.2–v11.4`):**
+  * Switched the silent keep-alive `AudioTrack` to `USAGE_VOICE_COMMUNICATION` with session-ID and stale-config guards so self-playback never falsely retriggers session hold.
+  * Added 0ms `[PRE-ARM]` when entering `MODE_ASSISTANT_CONVERSATION (7)` and held SCO continuously through Gemini's answer instead of cutting off early (avoiding Android 17 routing `USAGE_ASSISTANT` TTS to the phone earpiece).
+  * Disabled false `[INTERRUPT]` triggers on SDK 37 / mode 7, tightened continuity smoothing (`900ms` on SDK 37 / mode 7 vs `2500ms` on earlier Android) and post-answer release (`1200ms` cap, or `500ms` on clean mode-7 exit), and throttled urgent re-trigger attempts (`350ms`).
+* **3-Layer BT Watchdog, WakeLock Renewal & Cleaner Logs (`v11.2`):**
+  * Upgraded `isTargetBluetoothConnected()` to 3 layers (`AudioManager` → `BluetoothHeadset`/`BluetoothA2dp` proxies → bonded device `isConnected()` reflection) with a longer grace period to stop false disconnects.
+  * Extended `PARTIAL_WAKE_LOCK` timeout to `360s` with renewal every `45s` for long sessions.
+  * Reduced duplicate BT-off / disconnect log spam in `BtConnectionReceiver` (logs only when the service is actually running).
+* **SCO-Ready Confirmation Chime & Sonification Filtering (`v11.5`):**
+  * Excluded `CONTENT_TYPE_SONIFICATION` from assistant playback detection so Google's opening chime never marks an answer as already spoken.
+  * Added a soft `70ms` two-note confirmation chirp (`880 Hz → 1174.66 Hz`) played directly inside the active SCO channel once per session so riders know immediately when the helmet mic is live.
+* **Multi-Turn Conversation Fix (`v11.6-Gem`):**
+  * Resets `hasAssistantSpokenInSession` on each new recording rising edge (`recRisingEdge`), preventing premature SCO teardown on follow-up turns in multi-turn Gemini conversations.
+
+---
+
 ## 📱 Hardware & Software Compatibility
 
 ### 🔬 Verified & Tested Hardware (Our Testbed)
-Every feature, timeout fix, and audio behavior in **v11.1-Gem** was specifically tested and verified on:
+Every feature, timeout fix, and audio behavior through **v11.6-Gem** was specifically tested and verified on:
 * **Phone:** Xiaomi POCO X7 Pro (`Xiaomi 2412DPC0AG`)
-* **OS:** Xiaomi HyperOS (Android 15 / MediaTek Dimensity 8300-Ultra)
+* **OS:** Xiaomi HyperOS (Android 15/16 initially; upgraded to **Android 17 / SDK 37** for `v11.2–v11.6`)
 * **Helmet Intercom:** VR1 Bluetooth Helmet Intercom
 * **Motorcycle Display:** TF807 Linux Motorcycle Display (`1600x600`, Zlink5 v1.0.1, OpenCar GAL 1.4)
 * **Voice Engines:** Google Gemini & Google Assistant via Android Auto (`com.google.android.projection.gearhead`)
 
 ### 🌐 Expected Compatibility (Standard Android Bluetooth Architecture)
-Because AAMotoMic Gem relies on standard Android Bluetooth HFP/SCO and AudioManager APIs (API 24 to 35):
+Because AAMotoMic Gem relies on standard Android Bluetooth HFP/SCO and AudioManager APIs (API 24 to 35 target, tested up to Android 17 / SDK 37):
 * **Intercoms:** Any Bluetooth headset or helmet intercom supporting standard Bluetooth HFP/SCO (Cardo, Sena, Midland, FreedConn, etc.).
 * **Head Units:** Any aftermarket Linux/Android motorcycle display running Android Auto (Carpuride, Ottocast, Podofo, etc.) or wired/wireless motorcycle headunits.
-* **Smartphones:** Modern Android devices running Android 11 through 16. *(Note: Feedback and test logs from riders with Samsung OneUI, Google Pixel, or other devices are welcome!)*
+* **Smartphones:** Modern Android devices running Android 11 through 17. *(Note: Feedback and test logs from riders with Samsung OneUI, Google Pixel, or other devices are welcome!)*
 
 ---
 
