@@ -141,6 +141,24 @@ public class AudioRouterService extends Service {
         }
     };
 
+    private final Runnable delayedScoFallbackRunnable = new Runnable() {
+        @Override
+        @SuppressWarnings("deprecation")
+        public void run() {
+            if (!isRunning || !isSessionOpen || releaseInProgress || audioManager == null) return;
+            if (isScoOnSafe()) return;
+            int mode = audioManager.getMode();
+            if (mode == AudioManager.MODE_IN_CALL) return;
+            try {
+                audioManager.startBluetoothSco();
+                audioManager.setBluetoothScoOn(true);
+                DiagLogger.log(AudioRouterService.this, "[SCO-FALLBACK] startBluetoothSco() ritardato (250ms) invocato (mode=" + mode + ")");
+            } catch (Exception e) {
+                DiagLogger.log(AudioRouterService.this, "[SCO-FALLBACK] startBluetoothSco ritardato warning: " + e.getMessage());
+            }
+        }
+    };
+
     private int aggressiveReassertTick = 0;
     private int aggressiveSessionReasserts = 0;
 
@@ -641,13 +659,21 @@ public class AudioRouterService extends Service {
                     }
                 }
                 List<AudioDeviceInfo> devices = audioManager.getAvailableCommunicationDevices();
+                int btHeadsetCount = 0;
+                for (AudioDeviceInfo dev : devices) {
+                    int t = dev.getType();
+                    if (t == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                            || t == AudioDeviceInfo.TYPE_BLE_HEADSET) {
+                        btHeadsetCount++;
+                    }
+                }
                 boolean found = false;
                 for (AudioDeviceInfo dev : devices) {
                     int type = dev.getType();
                     if (type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
                             || type == AudioDeviceInfo.TYPE_BLE_HEADSET) {
                         String addr = safeGetAddress(dev);
-                        if (addr.equalsIgnoreCase(targetMac) || (addr.isEmpty() && devices.size() == 1)) {
+                        if (addr.equalsIgnoreCase(targetMac) || (addr.isEmpty() && btHeadsetCount == 1)) {
                             boolean ok = audioManager.setCommunicationDevice(dev);
                             found = true;
                             if (ok) {
@@ -661,6 +687,7 @@ public class AudioRouterService extends Service {
                             }
                             if (!isScoOnSafe()) {
                                 if (consecutiveScoFailAttempts >= 1) {
+                                    mainHandler.removeCallbacks(delayedScoFallbackRunnable);
                                     try {
                                         audioManager.startBluetoothSco();
                                         audioManager.setBluetoothScoOn(true);
@@ -669,9 +696,13 @@ public class AudioRouterService extends Service {
                                     } catch (Exception e) {
                                         DiagLogger.log(this, "[SCO-FALLBACK] startBluetoothSco warning: " + e.getMessage());
                                     }
+                                } else {
+                                    mainHandler.removeCallbacks(delayedScoFallbackRunnable);
+                                    mainHandler.postDelayed(delayedScoFallbackRunnable, 250L);
                                 }
                                 consecutiveScoFailAttempts++;
                             } else {
+                                mainHandler.removeCallbacks(delayedScoFallbackRunnable);
                                 consecutiveScoFailAttempts = 0;
                             }
                             break;
@@ -681,10 +712,29 @@ public class AudioRouterService extends Service {
                 if (!found) {
                     long nowMs = System.currentTimeMillis();
                     if (nowMs - lastTargetMissingLogMs >= 5000L) {
-                        DiagLogger.log(this, "[SCO] Target " + targetMac + " non presente tra communication devices disponibili.");
+                        StringBuilder sb = new StringBuilder();
+                        for (int i = 0; i < devices.size(); i++) {
+                            AudioDeviceInfo d = devices.get(i);
+                            if (i > 0) sb.append(" | ");
+                            sb.append("type=").append(d.getType())
+                                    .append(",addr=").append(safeGetAddress(d))
+                                    .append(",name=").append(d.getProductName());
+                        }
+                        DiagLogger.log(this, "[SCO] Target " + targetMac
+                                + " non presente tra communication devices disponibili: [" + sb + "]");
                         lastTargetMissingLogMs = nowMs;
                     }
                     trySwitchActiveHfpDevice(targetMac);
+                    if (!isScoOnSafe() && audioManager.getMode() != AudioManager.MODE_IN_CALL) {
+                        try {
+                            audioManager.startBluetoothSco();
+                            audioManager.setBluetoothScoOn(true);
+                            DiagLogger.log(this, "[SCO-FALLBACK] Target non in lista -> startBluetoothSco() legacy invocato (mode="
+                                    + audioManager.getMode() + ")");
+                        } catch (Exception e) {
+                            DiagLogger.log(this, "[SCO-FALLBACK] startBluetoothSco legacy warning: " + e.getMessage());
+                        }
+                    }
                 }
             } catch (Exception e) {
                 DiagLogger.log(this, "[SCO] Errore setCommunicationDevice: " + e.getMessage());
@@ -802,6 +852,7 @@ public class AudioRouterService extends Service {
             }
         }
 
+        mainHandler.removeCallbacks(delayedScoFallbackRunnable);
         mainHandler.removeCallbacks(releaseStep1Runnable);
         mainHandler.removeCallbacks(releaseStep2Runnable);
         mainHandler.postDelayed(releaseStep1Runnable, 100L);

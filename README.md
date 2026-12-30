@@ -1,7 +1,7 @@
 # AAMotoMic Gem 🏍️🎙️
 
 [![Android](https://img.shields.io/badge/Android-11%20to%2017%20(HyperOS%20%7C%20OneUI%20%7C%20Pixel)-blue.svg)](https://developer.android.com)
-[![Version](https://img.shields.io/badge/Version-11.6--Gem-success.svg)](https://github.com/GUAGGIO/AAMotoMic-Gem/releases)
+[![Version](https://img.shields.io/badge/Version-11.7--Gem-success.svg)](https://github.com/GUAGGIO/AAMotoMic-Gem/releases)
 [![License](https://img.shields.io/badge/License-GPLv3%2FMIT-orange.svg)](LICENSE)
 
 **AAMotoMic Gem** is an advanced open-source Android utility that seamlessly routes Android Auto microphone input and Google Assistant / Gemini voice responses directly to your motorcycle Bluetooth helmet intercom (Cardo, Sena, Midland, FreedConn, VR1, etc.).
@@ -81,7 +81,7 @@ If Gemini is reading a lengthy response (e.g., a long Wikipedia summary or news 
 
 ---
 
-### 8. Android 17 (SDK 37) Gemini Routing, Watchdog Hardening & Multi-Turn Fix (`v11.2-Gem` → `v11.6-Gem`)
+### 8. Android 17 (SDK 37) Gemini Routing, Watchdog Hardening & OEM Fallbacks (`v11.2-Gem` → `v11.7-Gem`)
 * **Android 17 `MODE_ASSISTANT_CONVERSATION (7)` & `AMSCO` support (`v11.2–v11.4`):**
   * Switched the silent keep-alive `AudioTrack` to `USAGE_VOICE_COMMUNICATION` with session-ID and stale-config guards so self-playback never falsely retriggers session hold.
   * Added 0ms `[PRE-ARM]` when entering `MODE_ASSISTANT_CONVERSATION (7)` and held SCO continuously through Gemini's answer instead of cutting off early (avoiding Android 17 routing `USAGE_ASSISTANT` TTS to the phone earpiece).
@@ -95,13 +95,16 @@ If Gemini is reading a lengthy response (e.g., a long Wikipedia summary or news 
   * Added a soft `70ms` two-note confirmation chirp (`880 Hz → 1174.66 Hz`) played directly inside the active SCO channel once per session so riders know immediately when the helmet mic is live.
 * **Multi-Turn Conversation Fix (`v11.6-Gem`):**
   * Resets `hasAssistantSpokenInSession` on each new recording rising edge (`recRisingEdge`), preventing premature SCO teardown on follow-up turns in multi-turn Gemini conversations.
+* **Faster SCO Bring-Up & OEM ROM Legacy Fallback (`v11.7-Gem`):**
+  * Adds a `250ms` delayed `startBluetoothSco()` fallback when `setCommunicationDevice()` succeeds but Android 17 hasn't raised SCO yet, preventing late helmet beeps and missed short commands.
+  * When a target headset is missing or has a masked address in `getAvailableCommunicationDevices()` (e.g., on ColorOS / OPPO devices), accepts a single BT headset with an empty address, logs the returned device list every `5s`, and invokes legacy `startBluetoothSco()` as a fallback.
 
 ---
 
 ## 📱 Hardware & Software Compatibility
 
 ### 🔬 Verified & Tested Hardware (Our Testbed)
-Every feature, timeout fix, and audio behavior through **v11.6-Gem** was specifically tested and verified on:
+Every feature, timeout fix, and audio behavior through **v11.7-Gem** was specifically tested and verified on:
 * **Phone:** Xiaomi POCO X7 Pro (`Xiaomi 2412DPC0AG`)
 * **OS:** Xiaomi HyperOS (Android 15/16 initially; upgraded to **Android 17 / SDK 37** for `v11.2–v11.6`)
 * **Helmet Intercom:** VR1 Bluetooth Helmet Intercom
