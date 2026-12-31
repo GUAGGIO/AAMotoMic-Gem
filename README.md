@@ -1,6 +1,6 @@
 # AAMotoMic Gem 🏍️🎙️
 
-[![Android](https://img.shields.io/badge/Android-11%20to%2017%20(HyperOS%20%7C%20OneUI%20%7C%20Pixel)-blue.svg)](https://developer.android.com)
+[![Android](https://img.shields.io/badge/Android-11%20to%2017%20(HyperOS%20%7C%20ColorOS%20%7C%20OneUI%20%7C%20Pixel)-blue.svg)](https://developer.android.com)
 [![Version](https://img.shields.io/badge/Version-11.7--Gem-success.svg)](https://github.com/GUAGGIO/AAMotoMic-Gem/releases)
 [![License](https://img.shields.io/badge/License-GPLv3%2FMIT-orange.svg)](LICENSE)
 
@@ -110,6 +110,9 @@ Every feature, timeout fix, and audio behavior through **v11.7-Gem** was specifi
 * **Helmet Intercom:** VR1 Bluetooth Helmet Intercom
 * **Motorcycle Display:** TF807 Linux Motorcycle Display (`1600x600`, Zlink5 v1.0.1, OpenCar GAL 1.4)
 * **Voice Engines:** Google Gemini & Google Assistant via Android Auto (`com.google.android.projection.gearhead`)
+
+### 🤝 Community-Verified Hardware
+* **OPPO CPH2307** (ColorOS / Android 15, SDK 35) + **Fodsports FX7** intercom + **Gallop Sprite D8 Pro** head unit — verified working on **`v11.7-Gem`** (bench-tested with default settings via the legacy `startBluetoothSco()` fallback; reported by `@freddy871` on XDA).
 
 ### 🌐 Expected Compatibility (Standard Android Bluetooth Architecture)
 Because AAMotoMic Gem relies on standard Android Bluetooth HFP/SCO and AudioManager APIs (API 24 to 35 target, tested up to Android 17 / SDK 37):
